@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/package.mk
 
-CC = mips-openwrt-linux-gcc
-CFLAGS = -Wall -g -O2
+CC ?= gcc
+CFLAGS ?= -Wall -g -O2
 INC_DIR= $(STAGING_DIR)/usr/include
 LINK_DIR= $(STAGING_DIR)/usr/lib
 LIBS= -lpcap

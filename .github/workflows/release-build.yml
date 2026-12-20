@@ -1,69 +1,84 @@
-name: Build
+name: Build APK
 
 on:
   release:
-    types:
-      - published
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }}
+    name: Build APK (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - aarch64_cortex-a53
-          - aarch64_cortex-a72
-          - aarch64_generic
-          - arm_arm1176jzf-s_vfp
-          - arm_arm926ej-s
-          - arm_cortex-a15_neon-vfpv4
-          - arm_cortex-a5_vfpv4
-          - arm_cortex-a7
-          - arm_cortex-a7_neon-vfpv4
-          - arm_cortex-a8_vfpv3
-          - arm_cortex-a9
-          - arm_cortex-a9_neon
-          - arm_cortex-a9_vfpv3-d16
-          - arm_fa526
-          - arm_mpcore
-          - arm_xscale
-          - i386_pentium-mmx
-          - i386_pentium4
-          - mips64_octeonplus
-          - mips_24kc
-          - mips_4kec
-          - mips_mips32
-          - mipsel_24kc
-          - mipsel_24kc_24kf
-          - mipsel_74kc
-          - mipsel_mips32
-          - x86_64
+        include:
+          - target: mediatek/filogic
+          - target: ramips/mt7621
+          - target: ipq40xx/generic
+          - target: x86/64
+          # 需要更多架构时，按 "target/subtarget" 追加（对应 OpenWrt releases/targets 目录）
 
     steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Building packages
-        uses: sbwml/openwrt-gh-action-sdk@master
-        env:
-          ARCH: ${{ matrix.arch }}-openwrt-21.02
-          FEEDNAME: packages_ci
-          PACKAGES: luci-app-mentohust
-          NO_REFRESH_CHECK: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison gawk g++ \
+            gettext git libncurses-dev libssl-dev python3 rsync unzip zlib1g-dev \
+            file wget zstd
+
+      - name: Download OpenWrt 25.12.4 SDK
+        id: sdk
+        run: |
+          set -e
+          TARGET="${{ matrix.target }}"
+          BASE="https://downloads.openwrt.org/releases/25.12.4/targets/$TARGET"
+          SDK_FILE=$(wget -qO- "$BASE/" | grep -oE 'openwrt-sdk-[^"<> ]*Linux-x86_64\.tar\.(zst|xz)' | head -n1)
+          test -n "$SDK_FILE" || { echo "SDK tarball not found for $TARGET"; exit 1; }
+          echo "SDK_FILE=$SDK_FILE" >> "$GITHUB_OUTPUT"
+          wget -q "$BASE/$SDK_FILE"
+          tar -xf "$SDK_FILE"
+          SDK_DIR="${SDK_FILE%.tar.zst}"; SDK_DIR="${SDK_DIR%.tar.xz}"
+          echo "SDK_DIR=$(realpath "$SDK_DIR")" >> "$GITHUB_OUTPUT"
+
+      - name: Build mentohust + luci-app-mentohust
+        run: |
+          set -e
+          SDK="${{ steps.sdk.outputs.SDK_DIR }}"
+          cp -r "$GITHUB_WORKSPACE/mentohust" "$SDK/package/mentohust"
+          cp -r "$GITHUB_WORKSPACE/luci-app-mentohust" "$SDK/package/luci-app-mentohust"
+          cd "$SDK"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          echo "CONFIG_PACKAGE_libpcap=y" >> .config
+          echo "CONFIG_PACKAGE_mentohust=y" >> .config
+          echo "CONFIG_PACKAGE_luci-app-mentohust=y" >> .config
+          make defconfig
+          make package/libpcap/compile V=s -j"$(nproc)"
+          make package/mentohust/compile V=s -j"$(nproc)"
+          make package/luci-app-mentohust/compile V=s -j"$(nproc)"
+
+      - name: Collect APK artifacts
+        run: |
+          set -e
+          SDK="${{ steps.sdk.outputs.SDK_DIR }}"
+          mkdir -p dist
+          find "$SDK/bin/packages" -name '*.apk' -exec cp -v {} dist/ \;
+          ls -l dist
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.arch }}
-          path: bin/packages/${{ matrix.arch }}/packages_ci/*.ipk
+          name: apk-${{ matrix.target }}
+          path: dist/*.apk
 
-      - name: Upload packages
-        uses: ncipollo/release-action@v1
-        with:
-          token: ${{ secrets.workflow_token }}
-          allowUpdates: true
-          replacesArtifacts: true
-          artifacts: "bin/packages/${{ matrix.arch }}/packages_ci/*.ipk"
+      - name: Upload to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.apk --clobber
